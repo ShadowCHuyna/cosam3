@@ -376,6 +376,11 @@ int cosam3_tcp_receive_str(int fd, char *dest, size_t maxSize) {
           errno = ECONNRESET;
         return -1;
       }
+      // a NUL byte must not hide the rest of the line
+      if (memchr(dest, 0, used + need - 1) != NULL) {
+        errno = EPROTO;
+        return -1;
+      }
       dest[used + need - 1] = 0; // remove '\n'
       return 0;
     }

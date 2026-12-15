@@ -256,6 +256,9 @@ extern cosam3_connection_t *cosam3_stream_accept(cosam3_session_t *ses);
 
 /*
  * sets up forwarding stream connection
+ * an empty hostname sends no HOST and lets the bridge use its default; a NULL
+ * hostname, or one with a space, control character, quote or backslash, is an
+ * error (blanks at the end are left out; outer quotes are allowed)
  * returns <0 on error, 0 on ok
  * you still have to call cosam3_close_session() on failure
  * sets ses->error on error

@@ -28,6 +28,11 @@ typedef struct {
   char buf[64];
   ssize_t n1;
   ssize_t n2;
+
+  const char *host;
+  const char *expect;
+  int expect_host;
+  int unexpected;
 } proto_ctx_t;
 
 static int mock_hello(int fd) {
@@ -373,6 +378,246 @@ START_TEST(test_stream_accept) {
 END_TEST
 
 ////////////////////////////////////////////////////////////////////////////////
+// stream forward
+
+static int accept_stream_session(proto_ctx_t *c) {
+  int fd = test_accept(c->lfd, 5000);
+
+  if (fd < 0)
+    return -1;
+  (void)cosam3_tcp_set_timeout_receive(fd, 5000);
+  if (!mock_create_session(fd, "STREAM", c->priv, c->pub)) {
+    cosam3_tcp_disconnect(fd);
+    return -1;
+  }
+  cosam3_tcp_disconnect(fd);
+  return 0;
+}
+
+static void srv_stream_forward_ok(void *arg) {
+  proto_ctx_t *c = arg;
+  char line[1024];
+  int fd;
+
+  if (accept_stream_session(c) != 0)
+    return;
+  fd = test_accept(c->lfd, 5000);
+  if (fd < 0)
+    return;
+  (void)cosam3_tcp_set_timeout_receive(fd, 5000);
+  if (!mock_hello(fd))
+    goto done;
+  if (!test_read_expect(fd, "STREAM FORWARD ID=", line, sizeof(line)))
+    goto done;
+  if (c->expect_host ? strstr(line, c->expect) == NULL
+                     : strstr(line, " HOST=") != NULL)
+    goto done;
+  if (!test_send_str(fd, "STREAM STATUS RESULT=OK\n"))
+    goto done;
+  c->server_ok = 1;
+done:
+  cosam3_tcp_disconnect(fd);
+}
+
+static void cli_stream_forward(void *arg) {
+  proto_ctx_t *c = arg;
+
+  if (cosam3_create_session(&c->ses, "127.0.0.1", c->port, NULL,
+                            COSAM3_SESSION_STREAM,
+                            COSAM3_SIG_EDDSA_SHA512_ED25519, NULL) != 0) {
+    c->rc = -1;
+    return;
+  }
+  c->rc = cosam3_stream_forward(&c->ses, c->host, 8080);
+}
+
+START_TEST(test_stream_forward_hostname) {
+  static const struct {
+    const char *host;
+    const char *expect;
+    int expect_host;
+  } cases[] = {
+      {"example.i2p", " HOST=example.i2p SILENT=false", 1},
+      {"", " SILENT=false", 0},
+      {" \t\n", " SILENT=false", 0},
+      {"example.i2p \t\n", " HOST=example.i2p SILENT=false", 1},
+      {"\"example.i2p\"", " HOST=\"example.i2p\" SILENT=false", 1},
+  };
+  char priv[TEST_PRIV_LEN + 1];
+  char pub[TEST_PUB_LEN + 1];
+
+  test_make_key(priv, TEST_PRIV_LEN, 'P');
+  test_make_key(pub, TEST_PUB_LEN, 'Q');
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    proto_ctx_t c;
+
+    memset(&c, 0, sizeof(c));
+    c.ses.fd = -1;
+    c.priv = priv;
+    c.pub = pub;
+    c.host = cases[i].host;
+    c.expect = cases[i].expect;
+    c.expect_host = cases[i].expect_host;
+    c.lfd = test_listen_loopback(&c.port);
+
+    test_run2(srv_stream_forward_ok, &c, cli_stream_forward, &c);
+
+    ck_assert_int_eq(c.server_ok, 1);
+    ck_assert_int_eq(c.rc, 0);
+    ck_assert_str_eq(c.ses.error, "");
+    ck_assert_int_ge(c.ses.fwd_fd, 0);
+    ck_assert_int_eq(test_close_session(&c.ses), 0);
+    ck_assert_int_eq(c.ses.fwd_fd, -1);
+    close(c.lfd);
+  }
+}
+END_TEST
+
+static void srv_stream_forward_invalid(void *arg) {
+  proto_ctx_t *c = arg;
+  int fd;
+
+  if (accept_stream_session(c) != 0)
+    return;
+  fd = test_accept(c->lfd, 200);
+  if (fd >= 0) {
+    c->unexpected = 1;
+    cosam3_tcp_disconnect(fd);
+  } else {
+    c->server_ok = 1;
+  }
+}
+
+static void cli_stream_forward_invalid(void *arg) {
+  static const char *const bad[] = {NULL, "bad host", "bad\nhost",
+                                    "bad\"host", "bad\\host"};
+  proto_ctx_t *c = arg;
+
+  if (cosam3_create_session(&c->ses, "127.0.0.1", c->port, NULL,
+                            COSAM3_SESSION_STREAM,
+                            COSAM3_SIG_EDDSA_SHA512_ED25519, NULL) != 0) {
+    c->rc = -1;
+    return;
+  }
+  c->rc = 0;
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    if (cosam3_stream_forward(&c->ses, bad[i], 8080) != -1 ||
+        strcmp(c->ses.error, "INVALID_HOSTNAME") != 0 ||
+        c->ses.fwd_fd != -1)
+      c->rc = -1;
+  }
+}
+
+START_TEST(test_stream_forward_invalid_hostname) {
+  char priv[TEST_PRIV_LEN + 1];
+  char pub[TEST_PUB_LEN + 1];
+  proto_ctx_t c;
+
+  test_make_key(priv, TEST_PRIV_LEN, 'P');
+  test_make_key(pub, TEST_PUB_LEN, 'Q');
+  memset(&c, 0, sizeof(c));
+  c.ses.fd = -1;
+  c.priv = priv;
+  c.pub = pub;
+  c.lfd = test_listen_loopback(&c.port);
+
+  test_run2(srv_stream_forward_invalid, &c, cli_stream_forward_invalid, &c);
+
+  ck_assert_int_eq(c.server_ok, 1);
+  ck_assert_int_eq(c.unexpected, 0);
+  ck_assert_int_eq(c.rc, 0);
+  ck_assert_int_eq(c.ses.fwd_fd, -1);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
+  close(c.lfd);
+}
+END_TEST
+
+static void srv_stream_forward_close(void *arg) {
+  proto_ctx_t *c = arg;
+  char line[1024];
+  int fd;
+
+  if (accept_stream_session(c) != 0)
+    return;
+  fd = test_accept(c->lfd, 5000);
+  if (fd < 0)
+    return;
+  (void)cosam3_tcp_set_timeout_receive(fd, 5000);
+  if (!mock_hello(fd))
+    goto done;
+  if (!test_read_expect(fd, "STREAM FORWARD ID=", line, sizeof(line)))
+    goto done;
+  c->server_ok = 1;
+done:
+  cosam3_tcp_disconnect(fd);
+}
+
+START_TEST(test_stream_forward_error_cleanup) {
+  char priv[TEST_PRIV_LEN + 1];
+  char pub[TEST_PUB_LEN + 1];
+  proto_ctx_t c;
+
+  test_make_key(priv, TEST_PRIV_LEN, 'P');
+  test_make_key(pub, TEST_PUB_LEN, 'Q');
+  memset(&c, 0, sizeof(c));
+  c.ses.fd = -1;
+  c.priv = priv;
+  c.pub = pub;
+  c.host = "example.i2p";
+  c.lfd = test_listen_loopback(&c.port);
+
+  test_run2(srv_stream_forward_close, &c, cli_stream_forward, &c);
+
+  ck_assert_int_eq(c.server_ok, 1);
+  ck_assert_int_eq(c.rc, -1);
+  ck_assert_int_eq(c.ses.fwd_fd, -1);
+  ck_assert_int_ge(c.ses.fd, 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
+  close(c.lfd);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// receive_str: NUL inside a reply line
+
+typedef struct {
+  int fd;
+  int rc1;
+  int rc2;
+  char line[64];
+} recv_str_ctx_t;
+
+static void recv_str_nul_coro(void *arg) {
+  recv_str_ctx_t *c = arg;
+
+  c->rc1 = cosam3_tcp_receive_str(c->fd, c->line, sizeof(c->line));
+  c->rc2 = cosam3_tcp_receive_str(c->fd, c->line, sizeof(c->line));
+}
+
+START_TEST(test_receive_str_rejects_nul) {
+  static const char bad[] = "BAD\0LINE\n";
+  recv_str_ctx_t c = {0};
+  int sv[2];
+
+  ck_assert_int_eq(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+  c.fd = sv[1];
+  ck_assert_int_eq(write(sv[0], bad, sizeof(bad) - 1),
+                   (ssize_t)(sizeof(bad) - 1));
+  ck_assert_int_eq(write(sv[0], "OK\n", 3), 3);
+
+  test_run(recv_str_nul_coro, &c);
+
+  ck_assert_int_eq(c.rc1, -1);
+  ck_assert_int_eq(c.rc2, 0);
+  ck_assert_str_eq(c.line, "OK");
+
+  close(sv[0]);
+  ck_assert_int_eq(test_close_fd(sv[1]), 0);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
 // name lookup
 
 static void srv_name_lookup_ok(void *arg) {
@@ -461,6 +706,55 @@ START_TEST(test_name_lookup_error) {
   ck_assert_int_eq(c.server_ok, 1);
   ck_assert_int_eq(c.rc, -1);
   ck_assert_str_eq(c.ses.error, "NOT_FOUND");
+
+  close(c.lfd);
+}
+END_TEST
+
+static void srv_name_lookup_missing_result(void *arg) {
+  proto_ctx_t *c = arg;
+  char line[1024];
+  char reply[8192];
+  int fd = test_accept(c->lfd, 5000);
+
+  if (fd < 0)
+    return;
+  (void)cosam3_tcp_set_timeout_receive(fd, 5000);
+  if (!mock_hello(fd))
+    goto done;
+  if (!test_read_expect(fd, "NAMING LOOKUP NAME=noresult.i2p", line,
+                        sizeof(line)))
+    goto done;
+
+  snprintf(reply, sizeof(reply),
+           "NAMING REPLY NAME=noresult.i2p VALUE=%s\n", c->pub);
+  c->server_ok = test_send_str(fd, reply);
+done:
+  cosam3_tcp_disconnect(fd);
+}
+
+static void cli_name_lookup_missing_result(void *arg) {
+  proto_ctx_t *c = arg;
+
+  c->rc = cosam3_name_lookup(&c->ses, "127.0.0.1", c->port, "noresult.i2p");
+}
+
+START_TEST(test_name_lookup_missing_result) {
+  char pub[TEST_PUB_LEN + 1];
+  proto_ctx_t c;
+
+  test_make_key(pub, TEST_PUB_LEN, 'Q');
+  memset(&c, 0, sizeof(c));
+  c.ses.fd = -1;
+  c.pub = pub;
+  c.lfd = test_listen_loopback(&c.port);
+
+  test_run2(srv_name_lookup_missing_result, &c,
+            cli_name_lookup_missing_result, &c);
+
+  ck_assert_int_eq(c.server_ok, 1);
+  ck_assert_int_eq(c.rc, -1);
+  ck_assert_str_eq(c.ses.error, "I2P_ERROR");
 
   close(c.lfd);
 }
@@ -720,8 +1014,13 @@ Suite *test_protocol_suite(void) {
   tcase_add_test(tc, test_create_session);
   tcase_add_test(tc, test_stream_connect);
   tcase_add_test(tc, test_stream_accept);
+  tcase_add_test(tc, test_stream_forward_hostname);
+  tcase_add_test(tc, test_stream_forward_invalid_hostname);
+  tcase_add_test(tc, test_stream_forward_error_cleanup);
+  tcase_add_test(tc, test_receive_str_rejects_nul);
   tcase_add_test(tc, test_name_lookup_ok);
   tcase_add_test(tc, test_name_lookup_error);
+  tcase_add_test(tc, test_name_lookup_missing_result);
   tcase_add_test(tc, test_generate_keys);
   tcase_add_test(tc, test_datagram_receive);
   tcase_add_test(tc, test_parse_reply);

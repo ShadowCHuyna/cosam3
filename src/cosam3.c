@@ -425,13 +425,13 @@ int cosam3_name_lookup(cosam3_session_t *ses, const char *hostname, int port,
         const char *rs = cosam3_find_field(rep, "RESULT"),
                    *pub = cosam3_find_field(rep, "VALUE");
         //
-        if (strcmp(rs, "OK") == 0) {
+        if (rs != NULL && strcmp(rs, "OK") == 0) {
           if (pub != NULL && cosam3_check_valid_key_length(pub)) {
             snprintf(ses->destkey, sizeof(ses->destkey), "%s", pub);
             set_error(ses, NULL);
             res = 0;
           }
-        } else if (rs[0]) {
+        } else if (rs != NULL && rs[0]) {
           set_error(ses, rs);
         }
       }
@@ -710,7 +710,7 @@ cosam3_connection_t *cosam3_stream_accept(cosam3_session_t *ses) {
       set_error(ses, "INVALID_KEY");
       goto error;
     }
-    snprintf(conn->destkey, sizeof(conn->destkey), "%s", repstr);
+    memcpy(conn->destkey, repstr, strlen(repstr) + 1);
     conn->ses = ses;
     conn->next = ses->connlist;
     ses->connlist = conn;
@@ -730,12 +730,39 @@ const char *cosam3_check_is_silent(cosam3_session_t *ses) {
   return (ses && ses->silent) ? "true" : "false";
 }
 
+static int cosam3_forward_hostname(const char *hostname, size_t *hostlen) {
+  size_t len;
+  int quoted;
+  //
+  if (hostname == NULL)
+    return -1;
+  len = strlen(hostname);
+  // blanks at the end (a line feed left by fgets()) are not sent
+  while (len > 0 &&
+         (hostname[len - 1] == ' ' ||
+          (hostname[len - 1] >= '\t' && hostname[len - 1] <= '\r')))
+    --len;
+  if (len > 1024 * 1024)
+    return -1;
+  // a space, control character, quote or backslash would add tokens;
+  // outer quotes around the whole hostname are allowed
+  quoted = (len > 2 && hostname[0] == '"' && hostname[len - 1] == '"');
+  for (size_t i = (size_t)quoted; i < len - (size_t)quoted; ++i) {
+    unsigned char ch = (unsigned char)hostname[i];
+    //
+    if (ch <= 32 || ch == 127 || ch == '"' || ch == '\\')
+      return -1;
+  }
+  *hostlen = len;
+  return 0;
+}
+
 int cosam3_stream_forward(cosam3_session_t *ses, const char *hostname, int port) {
   if (ses != NULL) {
     cosam3_field_list_t *rep = NULL;
+    size_t hostlen;
+    int fd = -1;
     //
-    if (hostname == NULL || !hostname[0])
-      hostname = "localhost";
     if (ses->type != COSAM3_SESSION_STREAM) {
       set_error(ses, "INVALID_SESSION_TYPE");
       return -1;
@@ -748,18 +775,23 @@ int cosam3_stream_forward(cosam3_session_t *ses, const char *hostname, int port)
       set_error(ses, "DUPLICATE_FORWARD");
       return -1;
     }
-    if ((ses->fwd_fd = cosam3_handshake_ip(ses->ip, ses->port)) < 0) {
+    if (cosam3_forward_hostname(hostname, &hostlen) != 0) {
+      set_error(ses, "INVALID_HOSTNAME");
+      return -1;
+    }
+    if ((fd = cosam3_handshake_ip(ses->ip, ses->port)) < 0) {
       set_error(ses, "IO_ERROR_SK");
       goto error;
     }
-    if (cosam3_tcp_printf(ses->fwd_fd,
-                          "STREAM FORWARD ID=%s PORT=%d HOST=%s SILENT=%s\n",
-                          ses->channel, port, hostname,
+    ses->fwd_fd = fd;
+    if (cosam3_tcp_printf(fd, "STREAM FORWARD ID=%s PORT=%d%s%.*s SILENT=%s\n",
+                          ses->channel, port, (hostlen ? " HOST=" : ""),
+                          (int)hostlen, hostname,
                           cosam3_check_is_silent(ses)) < 0) {
       set_error(ses, "IO_ERROR_PF");
       goto error;
     }
-    if ((rep = cosam3_read_reply(ses->fwd_fd)) == NULL) {
+    if ((rep = cosam3_read_reply(fd)) == NULL) {
       set_error(ses, "IO_ERROR_RP");
       goto error;
     }
@@ -776,6 +808,10 @@ int cosam3_stream_forward(cosam3_session_t *ses, const char *hostname, int port)
   error:
     if (rep != NULL)
       cosam3_free_field_list(rep);
+    if (fd >= 0 && ses->fwd_fd == fd) {
+      ses->fwd_fd = -1;
+      cosam3_tcp_disconnect(fd);
+    }
     return -1;
   }
   return -1;
