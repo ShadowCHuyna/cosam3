@@ -12,3 +12,6 @@ examples/sam3/streamcs
 examples/sam3/log
 examples/sam3/err
 
+compile_flags.txt
+shell.nix
+build

@@ -1,0 +1,3 @@
+[submodule "vendors/co"]
+	path = vendors/co
+	url = https://github.com/ShadowCHuyna/co

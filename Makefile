@@ -1,47 +1,91 @@
-CFLAGS := -Wall -g -O2 -std=gnu99
+include config.mk
 
-SRCS := \
-	src/libsam3/libsam3.c \
-	src/libsam3a/libsam3a.c
+EXE_EXT     ?=
 
-TESTS := \
-	src/ext/tinytest.c \
-	test/test.c \
-	test/libsam3/test_b32.c
+ifeq ($(PLATFORM),macos)
+	$(error unsupported)
+endif
 
-LIB_OBJS := ${SRCS:.c=.o}
-TEST_OBJS := ${TESTS:.c=.o}
+ifeq ($(PLATFORM),windows)
+	$(error unsupported)
+endif
 
-OBJS := ${LIB_OBJS} ${TEST_OBJS}
+rwildcard = $(foreach dir,$(wildcard $(1:=/*)),     \
+				$(call rwildcard,$(dir),$(2))	    \
+				$(filter $(subst *,%,$(2)),$(dir)))
 
-LIB := libsam3.a
+EXAMPLE         := $(patsubst %.c,%,$(notdir $(E)))
+EXAMPLES        = $(wildcard $(EXAMPLES_DIR)/*.c)
+EXAMPLE_NAMES   = $(patsubst $(EXAMPLES_DIR)/%.c,%,$(EXAMPLES))
 
-all: build check
+LIB_SOURCES     = $(wildcard $(SRC_DIR)/*.c)
+LIB_OBJECTS     = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(LIB_SOURCES))
+LIB_STATIC      = $(LIB_PLATFORM_DIR)/lib$(LIB_NAME).a
 
-check: libsam3-tests
-	./libsam3-tests
+TEST_SOURCES    = $(wildcard $(TEST_DIR)/*.c)
+TEST_OBJECTS    = $(patsubst $(TEST_DIR)/%.c,$(TEST_BUILD_DIR)/%.o,$(TEST_SOURCES))
+TEST_BIN        = $(TEST_BIN_DIR)/plib_tests$(EXE_EXT)
+CHECK_CFLAGS   := $(shell pkg-config --cflags check)
+CHECK_LIBS     := $(shell pkg-config --libs check)
 
-build: ${LIB}
+COSAM3_CFLAGS   = -D_GNU_SOURCE -I$(INC_DIR) -Iinclude -Ivendors/co
 
-${LIB}: ${LIB_OBJS}
-	${AR} -sr ${LIB} ${LIB_OBJS}
+.PHONY: all clean test example lib
 
-libsam3-tests: ${TEST_OBJS} ${LIB}
-	${CC} $^ -o $@
+all: lib test
+	@echo "build complete"
+
+dirs:
+	@mkdir -p $(OBJ_DIR) $(BIN_DIR) $(LIB_PLATFORM_DIR) $(TEST_BUILD_DIR) $(TEST_BIN_DIR)
+
+
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
+	@echo "CC  $<"
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(COSAM3_CFLAGS) -c $< -o $@
+
+$(LIB_STATIC): $(LIB_OBJECTS)
+	@echo "AR  $@"
+	@mkdir -p $(@D)
+	$(AR) rcs $@ $^
+
+lib: $(LIB_STATIC)
+	@echo "lib complete: $<"
+
+
+$(BIN_DIR)/%$(EXE_EXT): $(EXAMPLES_DIR)/%.c $(LIB_STATIC)
+	@echo "CC  $<"
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(COSAM3_CFLAGS) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+
+
+ifeq ($(strip $(EXAMPLE)),)
+example:
+	@echo "'make example E=<name> [ARGS=<args>]'"
+	@echo "examples: $(EXAMPLE_NAMES)"
+	@exit 1
+else
+example: $(BIN_DIR)/$(EXAMPLE)$(EXE_EXT)
+	./$< $(ARGS)
+endif
+
+$(TEST_BUILD_DIR)/%.o: $(TEST_DIR)/%.c $(TEST_DIR)/test_common.h
+	@echo "CC  $<"
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CHECK_CFLAGS) $(COSAM3_CFLAGS) -I$(TEST_DIR) -c $< -o $@
+
+$(TEST_BIN): $(TEST_OBJECTS) $(LIB_STATIC)
+	@echo "LD  $@"
+	@mkdir -p $(@D)
+	$(CC) $(TEST_OBJECTS) $(LIB_STATIC) $(CHECK_LIBS) -o $@ $(LDFLAGS)
+
+ifeq ($(strip $(TEST_SOURCES)),)
+test:
+	@echo "no tests yet"
+else
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+endif
 
 clean:
-	rm -f libsam3-tests ${LIB} ${OBJS} examples/sam3/samtest
-
-# TODO: this does not work yet because I don't know how to do it.
-boost:
-	gcc -Werror -Wall -Wextra -Wno-unused-parameter -std=c++11 -g -lboost_system -lboost_thread -lpthread examples/boost/boost.cpp -o boost
-
-%.o: %.c Makefile
-	${CC} ${CFLAGS} $(LDFLAGS) -c $< -o $@
-
-fmt:
-	find . -name '*.c' -exec clang-format -i {} \;
-	find . -name '*.h' -exec clang-format -i {} \;
-
-info:
-	@echo $(AR)
+	@rm -rf $(BUILD_DIR)
