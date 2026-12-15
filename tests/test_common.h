@@ -35,6 +35,60 @@ static inline void test_run2(co_fn fn1, void *arg1, co_fn fn2, void *arg2) {
   co_sched_free(&sched);
 }
 
+typedef struct {
+  int fd;
+  int rc;
+} test_close_fd_ctx_t;
+
+static inline void test_close_fd_coro(void *arg) {
+  test_close_fd_ctx_t *c = arg;
+
+  c->rc = cosam3_tcp_disconnect(c->fd);
+}
+
+static inline int test_close_fd(int fd) {
+  test_close_fd_ctx_t c = {.fd = fd};
+
+  test_run(test_close_fd_coro, &c);
+  return c.rc;
+}
+
+typedef struct {
+  cosam3_session_t *ses;
+  int rc;
+} test_close_session_ctx_t;
+
+static inline void test_close_session_coro(void *arg) {
+  test_close_session_ctx_t *c = arg;
+
+  c->rc = cosam3_close_session(c->ses);
+}
+
+static inline int test_close_session(cosam3_session_t *ses) {
+  test_close_session_ctx_t c = {.ses = ses};
+
+  test_run(test_close_session_coro, &c);
+  return c.rc;
+}
+
+typedef struct {
+  cosam3_connection_t *conn;
+  int rc;
+} test_close_conn_ctx_t;
+
+static inline void test_close_conn_coro(void *arg) {
+  test_close_conn_ctx_t *c = arg;
+
+  c->rc = cosam3_close_connection(c->conn);
+}
+
+static inline int test_close_connection(cosam3_connection_t *conn) {
+  test_close_conn_ctx_t c = {.conn = conn};
+
+  test_run(test_close_conn_coro, &c);
+  return c.rc;
+}
+
 /*
  * Create a listening TCP socket on 127.0.0.1 and return its fd.  The chosen
  * port is stored in *port.  Must be called outside a coroutine.

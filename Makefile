@@ -24,7 +24,7 @@ LIB_STATIC      = $(LIB_PLATFORM_DIR)/lib$(LIB_NAME).a
 
 TEST_SOURCES    = $(wildcard $(TEST_DIR)/*.c)
 TEST_OBJECTS    = $(patsubst $(TEST_DIR)/%.c,$(TEST_BUILD_DIR)/%.o,$(TEST_SOURCES))
-TEST_BIN        = $(TEST_BIN_DIR)/plib_tests$(EXE_EXT)
+TEST_BIN        = $(TEST_BIN_DIR)/cosam3_tests$(EXE_EXT)
 CHECK_CFLAGS   := $(shell pkg-config --cflags check)
 CHECK_LIBS     := $(shell pkg-config --libs check)
 

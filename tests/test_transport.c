@@ -253,8 +253,9 @@ START_TEST(test_receive_timeout) {
   ck_assert_int_eq(c.n, -1);
   ck_assert_int_eq(c.err, ETIMEDOUT);
 
-  /* disconnect must also work outside a coroutine (fallback path) */
-  ck_assert_int_eq(cosam3_tcp_disconnect(sp[0]), 0);
+  /* disconnect outside a coroutine must fail */
+  ck_assert_int_eq(cosam3_tcp_disconnect(sp[0]), -1);
+  ck_assert_int_eq(test_close_fd(sp[0]), 0);
   close(sp[1]);
 }
 END_TEST

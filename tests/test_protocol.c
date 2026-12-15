@@ -101,7 +101,7 @@ START_TEST(test_handshake) {
   ck_assert_int_ge(c.hs_fd, 0);
   ck_assert_uint_eq(c.hs_ip, htonl(INADDR_LOOPBACK));
 
-  ck_assert_int_eq(cosam3_tcp_disconnect(c.hs_fd), 0);
+  ck_assert_int_eq(test_close_fd(c.hs_fd), 0);
   close(c.lfd);
 }
 END_TEST
@@ -156,7 +156,7 @@ START_TEST(test_create_session) {
   ck_assert_int_ge(channel_len, 32);
   ck_assert_int_le(channel_len, 64);
 
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
   close(c.lfd);
 }
 END_TEST
@@ -260,9 +260,9 @@ START_TEST(test_stream_connect) {
   ck_assert_str_eq(c.conn->destkey, pub);
   ck_assert_ptr_eq(c.ses.connlist, c.conn);
 
-  ck_assert_int_eq(cosam3_close_connection(c.conn), 0);
+  ck_assert_int_eq(test_close_connection(c.conn), 0);
   ck_assert_ptr_null(c.ses.connlist);
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
   close(c.lfd);
 }
 END_TEST
@@ -365,9 +365,9 @@ START_TEST(test_stream_accept) {
   ck_assert_str_eq(c.conn->destkey, pub);
   ck_assert_ptr_eq(c.ses.connlist, c.conn);
 
-  ck_assert_int_eq(cosam3_close_connection(c.conn), 0);
+  ck_assert_int_eq(test_close_connection(c.conn), 0);
   ck_assert_ptr_null(c.ses.connlist);
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
   close(c.lfd);
 }
 END_TEST
@@ -594,7 +594,7 @@ START_TEST(test_datagram_receive) {
   ck_assert_int_eq(c.n2, -1);
   ck_assert_str_eq(c.ses.error, "I2P_ERROR_BUFFER_TOO_SMALL");
 
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
   close(c.lfd);
 }
 END_TEST

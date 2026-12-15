@@ -46,15 +46,18 @@
 ////////////////////////////////////////////////////////////////////////////////
 int cosam3_debug = 0;
 
+static const char *const cosam3_sigtypes[] = {
+    "SIGNATURE_TYPE=DSA_SHA1", "SIGNATURE_TYPE=ECDSA_SHA256_P256",
+    "SIGNATURE_TYPE=ECDSA_SHA384_P384", "SIGNATURE_TYPE=ECDSA_SHA512_P521",
+    "SIGNATURE_TYPE=EdDSA_SHA512_Ed25519"};
+
 ////////////////////////////////////////////////////////////////////////////////
 int cosam3_check_valid_key_length(const char *pubkey) {
   if (pubkey == NULL)
     return 0;
-  if (strlen(pubkey) >= COSAM3_PUBKEY_SIZE &&
-      strlen(pubkey) <= COSAM3_PUBKEY_SIZE + COSAM3_CERT_SIZE) {
-    return 1;
-  }
-  return 0;
+  size_t len = strlen(pubkey);
+  return len >= COSAM3_PUBKEY_SIZE &&
+         len <= COSAM3_PUBKEY_SIZE + COSAM3_CERT_SIZE;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -63,10 +66,8 @@ void cosam3_free_field_list(cosam3_field_list_t *list) {
     cosam3_field_list_t *c = list;
     //
     list = list->next;
-    if (c->name != NULL)
-      free(c->name);
-    if (c->value != NULL)
-      free(c->value);
+    free(c->name);
+    free(c->value);
     free(c);
   }
 }
@@ -89,19 +90,7 @@ const char *cosam3_find_field(const cosam3_field_list_t *list,
 }
 
 static char *xstrdup(const char *s, int len) {
-  if (len >= 0) {
-    char *res = malloc((size_t)len + 1);
-    //
-    if (res != NULL) {
-      if (len > 0)
-        memcpy(res, s, (size_t)len);
-      res[len] = 0;
-    }
-    //
-    return res;
-  }
-  //
-  return NULL;
+  return len >= 0 ? strndup(s, (size_t)len) : NULL;
 }
 
 // returns NULL if there are no more tokens
@@ -136,6 +125,8 @@ cosam3_field_list_t *cosam3_parse_reply(const char *rep) {
   cosam3_field_list_t *first = NULL, *last, *c;
   const char *p = rep, *e, *e1;
   //
+  if (rep == NULL)
+    return NULL;
   // first 2 words
   while (*p && isspace((unsigned char)*p))
     ++p;
@@ -163,10 +154,10 @@ cosam3_field_list_t *cosam3_parse_reply(const char *rep) {
       break; // no more tokens
     //
     if (cosam3_debug)
-      fprintf(stderr, "<%s>\n", p);
+      fprintf(stderr, "<%.*s>\n", (int)(e - p), p);
     //
     if ((c = malloc(sizeof(cosam3_field_list_t))) == NULL)
-      return NULL;
+      goto error;
     c->next = NULL;
     c->name = c->value = NULL;
     last->next = c;
@@ -234,6 +225,7 @@ int cosam3_is_good_reply(const cosam3_field_list_t *list, const char *r0,
           return 1;
         }
       }
+      return 0;
     }
     return 1;
   }
@@ -292,7 +284,7 @@ static uint32_t genSeed(void) {
   static uint32_t counter = 1;
   uint32_t res;
   //
-  struct sysinfo sy;
+  struct sysinfo sy = {0};
   pid_t pid = getpid();
   //
   sysinfo(&sy);
@@ -314,26 +306,14 @@ size_t cosam3_gen_channel_name(char *dest, size_t minlen, size_t maxlen) {
   if (dest == NULL || minlen < 1 || maxlen < minlen || minlen > 65536 ||
       maxlen > 65536)
     return (size_t)-1;
+  static const char chars[] =
+      "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+  //
   bjprngInit(&rc, genSeed());
   len = minlen + (bjprngRand(&rc) % (maxlen - minlen + 1));
   retlen = len;
-  while (len--) {
-    int ch = (int)(bjprngRand(&rc) % 64);
-    //
-    if (ch >= 0 && ch < 10)
-      ch += '0';
-    else if (ch >= 10 && ch < 36)
-      ch += 'A' - 10;
-    else if (ch >= 36 && ch < 62)
-      ch += 'a' - 36;
-    else if (ch == 62)
-      ch = '-';
-    else if (ch == 63)
-      ch = '_';
-    else if (ch > 64)
-      abort();
-    *dest++ = (char)ch;
-  }
+  while (len--)
+    *dest++ = chars[bjprngRand(&rc) % 64];
   *dest++ = 0;
   return retlen;
 }
@@ -377,9 +357,7 @@ int cosam3_handshake(const char *hostname, int port, uint32_t *ip) {
 
 ////////////////////////////////////////////////////////////////////////////////
 static inline void set_error(cosam3_session_t *ses, const char *errstr) {
-  memset(ses->error, 0, sizeof(ses->error));
-  if (errstr != NULL)
-    strncpy(ses->error, errstr, sizeof(ses->error) - 1);
+  snprintf(ses->error, sizeof(ses->error), "%s", errstr ? errstr : "");
 }
 
 int cosam3_generate_keys(cosam3_session_t *ses, const char *hostname, int port,
@@ -387,22 +365,19 @@ int cosam3_generate_keys(cosam3_session_t *ses, const char *hostname, int port,
   if (ses != NULL) {
     cosam3_field_list_t *rep = NULL;
     int fd, res = -1;
-    static const char *sigtypes[5] = {
-        "SIGNATURE_TYPE=DSA_SHA1", "SIGNATURE_TYPE=ECDSA_SHA256_P256",
-        "SIGNATURE_TYPE=ECDSA_SHA384_P384", "SIGNATURE_TYPE=ECDSA_SHA512_P521",
-        "SIGNATURE_TYPE=EdDSA_SHA512_Ed25519"};
     //
+    if (sig_type < 0 ||
+        sig_type >= (int)(sizeof(cosam3_sigtypes) / sizeof(cosam3_sigtypes[0]))) {
+      set_error(ses, "INVALID_SIGTYPE");
+      return -1;
+    }
     if ((fd = cosam3_handshake(hostname, port, NULL)) < 0) {
       set_error(ses, "I2P_ERROR");
       return -1;
     }
     //
-    if (sig_type < 0 || sig_type >= (int)(sizeof(sigtypes) / sizeof(sigtypes[0]))) {
-      set_error(ses, "INVALID_SIGTYPE");
-      cosam3_tcp_disconnect(fd);
-      return -1;
-    }
-    if (cosam3_tcp_printf(fd, "DEST GENERATE %s\n", sigtypes[sig_type]) < 0) {
+    if (cosam3_tcp_printf(fd, "DEST GENERATE %s\n",
+                          cosam3_sigtypes[sig_type]) < 0) {
       set_error(ses, "DEST_ERROR");
       cosam3_tcp_disconnect(fd);
       return -1;
@@ -419,10 +394,8 @@ int cosam3_generate_keys(cosam3_session_t *ses, const char *hostname, int port,
                strlen(priv) > COSAM3_PRIVKEY_MAX_SIZE) {
       set_error(ses, "PRIVKEY_ERROR");
     } else {
-      strncpy(ses->pubkey, pub, sizeof(ses->pubkey) - 1);
-      ses->pubkey[sizeof(ses->pubkey) - 1] = 0;
-      strncpy(ses->privkey, priv, sizeof(ses->privkey) - 1);
-      ses->privkey[sizeof(ses->privkey) - 1] = 0;
+      snprintf(ses->pubkey, sizeof(ses->pubkey), "%s", pub);
+      snprintf(ses->privkey, sizeof(ses->privkey), "%s", priv);
       res = 0;
     }
     //
@@ -454,8 +427,7 @@ int cosam3_name_lookup(cosam3_session_t *ses, const char *hostname, int port,
         //
         if (strcmp(rs, "OK") == 0) {
           if (pub != NULL && cosam3_check_valid_key_length(pub)) {
-            strncpy(ses->destkey, pub, sizeof(ses->destkey) - 1);
-            ses->destkey[sizeof(ses->destkey) - 1] = 0;
+            snprintf(ses->destkey, sizeof(ses->destkey), "%s", pub);
             set_error(ses, NULL);
             res = 0;
           }
@@ -483,16 +455,11 @@ int cosam3_close_connection(cosam3_connection_t *conn) {
     int res = cosam3_close_connection_internal(conn);
     //
     if (conn->ses != NULL) {
-      for (cosam3_connection_t *p = NULL, *c = conn->ses->connlist; c != NULL;
-           p = c, c = c->next) {
-        if (c == conn) {
-          if (p == NULL)
-            conn->ses->connlist = c->next;
-          else
-            p->next = c->next;
-          break;
-        }
-      }
+      cosam3_connection_t **pp = &conn->ses->connlist;
+      while (*pp != NULL && *pp != conn)
+        pp = &(*pp)->next;
+      if (*pp != NULL)
+        *pp = conn->next;
     }
     free(conn);
     //
@@ -512,8 +479,7 @@ int cosam3_close_session(cosam3_session_t *ses) {
       cosam3_tcp_disconnect(ses->fwd_fd);
     if (ses->fd >= 0)
       cosam3_tcp_disconnect(ses->fd);
-    memset(ses, 0, sizeof(cosam3_session_t));
-    ses->fd = -1;
+    *ses = (cosam3_session_t){.fd = -1, .fwd_fd = -1};
     return 0;
   }
   return -1;
@@ -526,36 +492,29 @@ int cosam3_create_silent_session(cosam3_session_t *ses, const char *hostname,
                                  const char *params) {
   int r = cosam3_create_session(ses, hostname, port, privkey, type, sig_type,
                                 params);
-  if (r != 0) {
-    return r;
-  }
-  ses->silent = true;
-  return 0;
+  if (r == 0)
+    ses->silent = true;
+  return r;
 }
 
 int cosam3_create_session(cosam3_session_t *ses, const char *hostname, int port,
                           const char *privkey, cosam3_session_type_t type,
                           cosam3_sig_type_t sig_type, const char *params) {
   static const char *typenames[3] = {"RAW", "DATAGRAM", "STREAM"};
-  static const char *sigtypes[5] = {
-      "SIGNATURE_TYPE=DSA_SHA1", "SIGNATURE_TYPE=ECDSA_SHA256_P256",
-      "SIGNATURE_TYPE=ECDSA_SHA384_P384", "SIGNATURE_TYPE=ECDSA_SHA512_P521",
-      "SIGNATURE_TYPE=EdDSA_SHA512_Ed25519"};
   cosam3_field_list_t *rep;
   const char *v = NULL;
-  const char *pdel = (params != NULL ? " " : "");
   //
   if (ses == NULL)
     return -1;
   //
-  memset(ses, 0, sizeof(cosam3_session_t));
-  ses->fd = -1;
-  ses->fwd_fd = -1;
-  ses->silent = false;
+  *ses = (cosam3_session_t){.fd = -1, .fwd_fd = -1};
   //
   if (privkey != NULL && strlen(privkey) < COSAM3_PRIVKEY_MIN_SIZE)
     goto error;
   if ((int)type < 0 || (int)type > 2)
+    goto error;
+  if (sig_type < 0 ||
+      sig_type >= (int)(sizeof(cosam3_sigtypes) / sizeof(cosam3_sigtypes[0])))
     goto error;
   if (privkey == NULL)
     privkey = "TRANSIENT";
@@ -574,9 +533,10 @@ int cosam3_create_session(cosam3_session_t *ses, const char *hostname, int port,
     fprintf(stderr, "cosam3_create_session: creating session (%s)...\n",
             typenames[(int)type]);
   if (cosam3_tcp_printf(
-          ses->fd, "SESSION CREATE STYLE=%s ID=%s DESTINATION=%s %s %s %s\n",
-          typenames[(int)type], ses->channel, privkey, sigtypes[(int)sig_type],
-          pdel, (params != NULL ? params : "")) < 0)
+          ses->fd, "SESSION CREATE STYLE=%s ID=%s DESTINATION=%s %s%s%s\n",
+          typenames[(int)type], ses->channel, privkey,
+          cosam3_sigtypes[(int)sig_type], params ? " " : "",
+          params ? params : "") < 0)
     goto error;
   if ((rep = cosam3_read_reply(ses->fd)) == NULL)
     goto error;
@@ -594,10 +554,10 @@ int cosam3_create_session(cosam3_session_t *ses, const char *hostname, int port,
   // save our keys
   if (strlen(v) > COSAM3_PRIVKEY_MAX_SIZE) {
     fprintf(stderr, "ERROR, Unexpected key size (%li)!\n", (long)strlen(v));
+    cosam3_free_field_list(rep);
     goto error;
   }
-  strncpy(ses->privkey, v, sizeof(ses->privkey) - 1);
-  ses->privkey[sizeof(ses->privkey) - 1] = 0;
+  snprintf(ses->privkey, sizeof(ses->privkey), "%s", v);
   cosam3_free_field_list(rep);
   // get public key
   if (cosam3_tcp_printf(ses->fd, "NAMING LOOKUP NAME=ME\n") < 0)
@@ -616,8 +576,7 @@ int cosam3_create_session(cosam3_session_t *ses, const char *hostname, int port,
     cosam3_free_field_list(rep);
     goto error;
   }
-  strncpy(ses->pubkey, v, sizeof(ses->pubkey) - 1);
-  ses->pubkey[sizeof(ses->pubkey) - 1] = 0;
+  snprintf(ses->pubkey, sizeof(ses->pubkey), "%s", v);
   cosam3_free_field_list(rep);
   //
   if (cosam3_debug)
@@ -634,11 +593,9 @@ cosam3_connection_t *cosam3_stream_connect(cosam3_session_t *ses,
     cosam3_field_list_t *rep;
     cosam3_connection_t *conn;
     //
-    for (size_t i = 0; destkey[i] != 0; i++) {
-      if (destkey[i] == '\n') {
-        set_error(ses, "INVALID_KEY_SYMBOLS");
-        return NULL;
-      }
+    if (destkey != NULL && strchr(destkey, '\n') != NULL) {
+      set_error(ses, "INVALID_KEY_SYMBOLS");
+      return NULL;
     }
     if (ses->type != COSAM3_SESSION_STREAM) {
       set_error(ses, "INVALID_SESSION_TYPE");
@@ -686,8 +643,7 @@ cosam3_connection_t *cosam3_stream_connect(cosam3_session_t *ses,
     }
     cosam3_free_field_list(rep);
     if (conn != NULL) {
-      strncpy(conn->destkey, destkey, sizeof(conn->destkey) - 1);
-      conn->destkey[sizeof(conn->destkey) - 1] = 0;
+      snprintf(conn->destkey, sizeof(conn->destkey), "%s", destkey);
       conn->ses = ses;
       conn->next = ses->connlist;
       ses->connlist = conn;
@@ -754,9 +710,7 @@ cosam3_connection_t *cosam3_stream_accept(cosam3_session_t *ses) {
       set_error(ses, "INVALID_KEY");
       goto error;
     }
-    cosam3_free_field_list(rep);
-    strncpy(conn->destkey, repstr, sizeof(conn->destkey) - 1);
-    conn->destkey[sizeof(conn->destkey) - 1] = 0;
+    snprintf(conn->destkey, sizeof(conn->destkey), "%s", repstr);
     conn->ses = ses;
     conn->next = ses->connlist;
     ses->connlist = conn;
@@ -773,17 +727,15 @@ cosam3_connection_t *cosam3_stream_accept(cosam3_session_t *ses) {
 }
 
 const char *cosam3_check_is_silent(cosam3_session_t *ses) {
-  if (ses->silent == true) {
-    return "true";
-  } else {
-    return "false";
-  }
+  return (ses && ses->silent) ? "true" : "false";
 }
 
 int cosam3_stream_forward(cosam3_session_t *ses, const char *hostname, int port) {
   if (ses != NULL) {
     cosam3_field_list_t *rep = NULL;
     //
+    if (hostname == NULL || !hostname[0])
+      hostname = "localhost";
     if (ses->type != COSAM3_SESSION_STREAM) {
       set_error(ses, "INVALID_SESSION_TYPE");
       return -1;
@@ -833,7 +785,7 @@ int cosam3_datagram_send(cosam3_session_t *ses, const char *destkey,
                          const void *buf, size_t bufsize) {
   if (ses != NULL) {
     char *dbuf;
-    int res, dbufsz;
+    int res, dbufsz, n;
     //
     if (ses->type == COSAM3_SESSION_STREAM) {
       set_error(ses, "INVALID_SESSION_TYPE");
@@ -856,9 +808,8 @@ int cosam3_datagram_send(cosam3_session_t *ses, const char *destkey,
       set_error(ses, "OUT_OF_MEMORY");
       return -1;
     }
-    memset(dbuf, 0, (size_t)dbufsz);
-    sprintf(dbuf, "3.0 %s %s\n", ses->channel, destkey);
-    memcpy(dbuf + strlen(dbuf), buf, bufsize);
+    n = sprintf(dbuf, "3.0 %s %s\n", ses->channel, destkey);
+    memcpy(dbuf + n, buf, bufsize);
     res = cosam3_udp_send_to_ip(ses->ip, ses->port, dbuf, (size_t)dbufsz);
     free(dbuf);
     set_error(ses, (res < 0 ? "IO_ERROR" : NULL));
@@ -898,8 +849,7 @@ ssize_t cosam3_datagram_receive(cosam3_session_t *ses, void *buf,
     //
     if ((v = cosam3_find_field(rep, "DESTINATION")) != NULL &&
         cosam3_check_valid_key_length(v)) {
-      strncpy(ses->destkey, v, sizeof(ses->destkey) - 1);
-      ses->destkey[sizeof(ses->destkey) - 1] = 0;
+      snprintf(ses->destkey, sizeof(ses->destkey), "%s", v);
     }
     v = cosam3_find_field(rep, "SIZE"); // we have this field -- for sure
     if (!v[0] || !isdigit((unsigned char)*v)) {
@@ -947,9 +897,8 @@ ssize_t cosam3_base32_encode(char *dest, size_t destsz, const void *srcbuf,
     //
     while (srcsize > 0) {
       int blksize = (int)(srcsize < 5 ? srcsize : 5);
-      unsigned char n[8];
+      unsigned char n[8] = {0};
       //
-      memset(n, 0, sizeof(n));
       switch (blksize) {
       case 5:
         n[7] = (src[4] & 0x1f);
@@ -1000,7 +949,7 @@ ssize_t cosam3_base32_encode(char *dest, size_t destsz, const void *srcbuf,
       }
       destsize += 8;
     }
-    if (destsize <= (ssize_t)destsz) {
+    if (destsize < (ssize_t)destsz) {
       *dest++ = 0; // make valid asciiz string
     }
     return destsize;

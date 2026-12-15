@@ -108,7 +108,7 @@ START_TEST(test_i2pd_handshake) {
   test_run(i2p_handshake, &c);
 
   ck_assert_int_ge(c.fd, 0);
-  ck_assert_int_eq(cosam3_tcp_disconnect(c.fd), 0);
+  ck_assert_int_eq(test_close_fd(c.fd), 0);
 }
 END_TEST
 
@@ -138,7 +138,7 @@ START_TEST(test_i2pd_create_session) {
   ck_assert_int_ge(channel_len, 32);
   ck_assert_int_le(channel_len, 64);
 
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
 }
 END_TEST
 
@@ -184,7 +184,7 @@ START_TEST(test_i2pd_dgram_session) {
   ck_assert_int_ge((int)strlen(c.ses.pubkey), COSAM3_PUBKEY_SIZE);
   ck_assert_int_eq(c.ses.port, 7655);
 
-  ck_assert_int_eq(cosam3_close_session(&c.ses), 0);
+  ck_assert_int_eq(test_close_session(&c.ses), 0);
 }
 END_TEST
 
@@ -328,11 +328,11 @@ START_TEST(test_i2pd_stream_self) {
   ck_assert_str_eq(c.ca->destkey, c.b.pubkey);
 
   if (c.ca != NULL)
-    cosam3_close_connection(c.ca);
+    test_close_connection(c.ca);
   if (c.cb != NULL)
-    cosam3_close_connection(c.cb);
-  cosam3_close_session(&c.a);
-  cosam3_close_session(&c.b);
+    test_close_connection(c.cb);
+  test_close_session(&c.a);
+  test_close_session(&c.b);
 }
 END_TEST
 

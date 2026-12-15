@@ -89,21 +89,24 @@ static void timeout_remove(int fd) {
   }
 }
 
-////////////////////////////////////////////////////////////////////////////////
-/* coroutine helpers */
-
-static int co_available(void) {
-  co_t *self = co_self();
-  return (self != NULL && self->sched != NULL);
-}
-
-static int co_require(void) {
-  if (!co_available()) {
-    errno = EINVAL;
+static int timeout_set(int fd, int timeoutms, int is_send) {
+  if (fd < 0 || timeoutms < 0)
+    return -1;
+  timeout_entry_t *e = timeout_ensure(fd);
+  //
+  if (e == NULL) {
+    errno = ENOMEM;
     return -1;
   }
+  if (is_send)
+    e->snd_ms = timeoutms;
+  else
+    e->rcv_ms = timeoutms;
   return 0;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+/* coroutine helpers */
 
 /*
  * Wait for an fd to become ready.  A timeout <= 0 means "no timeout" and
@@ -113,8 +116,6 @@ static int co_require(void) {
 static int wait_io(int fd, short events, int timeout_ms) {
   if (timeout_ms <= 0)
     return 1;
-  if (co_require() < 0)
-    return -1;
   //
   int rc = co_poll(fd, (unsigned)events, timeout_ms);
   //
@@ -129,55 +130,25 @@ static int wait_io(int fd, short events, int timeout_ms) {
   return 1;
 }
 
-/* close an fd without shutdown, using coroutine I/O when possible */
-static void close_fd(int fd) {
-  if (fd < 0)
-    return;
-  if (co_available()) {
-    (void)co_close(fd);
-    return;
-  }
-  close(fd);
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 int cosam3_tcp_set_timeout_send(int fd, int timeoutms) {
-  if (fd >= 0 && timeoutms >= 0) {
-    timeout_entry_t *e = timeout_ensure(fd);
-    //
-    if (e == NULL) {
-      errno = ENOMEM;
-      return -1;
-    }
-    e->snd_ms = timeoutms;
-    return 0;
-  }
-  return -1;
+  return timeout_set(fd, timeoutms, 1);
 }
 
 int cosam3_tcp_set_timeout_receive(int fd, int timeoutms) {
-  if (fd >= 0 && timeoutms >= 0) {
-    timeout_entry_t *e = timeout_ensure(fd);
-    //
-    if (e == NULL) {
-      errno = ENOMEM;
-      return -1;
-    }
-    e->rcv_ms = timeoutms;
-    return 0;
-  }
-  return -1;
+  return timeout_set(fd, timeoutms, 0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 int cosam3_tcp_connect_ip(uint32_t ip, int port) {
-  struct sockaddr_in addr;
+  struct sockaddr_in addr = {0};
   int fd, val = 1;
-  char ipstr[18];
+  char ipstr[18] = {0};
   //
   if (ip == 0 || ip == 0xffffffffUL || port < 1 || port > 65535)
     return -1;
-  if (co_require() < 0)
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
     return -1;
   //
   if ((fd = co_socket(AF_INET, SOCK_STREAM, 0)) < 0) {
@@ -187,12 +158,10 @@ int cosam3_tcp_connect_ip(uint32_t ip, int port) {
     return -1;
   }
   //
-  memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   addr.sin_addr.s_addr = ip;
   //
-  ipstr[0] = 0;
   if (cosam3_debug) {
     if (getnameinfo((struct sockaddr *)&addr, sizeof(struct sockaddr_in), ipstr,
                     sizeof(ipstr), NULL, 0, NI_NUMERICHOST) == 0) {
@@ -209,7 +178,7 @@ int cosam3_tcp_connect_ip(uint32_t ip, int port) {
     errno = -rc;
     if (cosam3_debug)
       fprintf(stderr, "ERROR: can't connect\n");
-    close_fd(fd);
+    (void)co_close(fd);
     return -1;
   }
   //
@@ -227,20 +196,21 @@ int cosam3_tcp_connect(const char *hostname, int port, uint32_t *ip) {
     return -1;
   //
   host = gethostbyname(hostname);
-  if (host == NULL || host->h_name == NULL || !host->h_name[0]) {
+  if (host == NULL || host->h_name == NULL || !host->h_name[0] ||
+      host->h_addr_list == NULL || host->h_addr_list[0] == NULL) {
     if (cosam3_debug)
       fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
     return -1;
   }
+  uint32_t ipaddr = ((struct in_addr *)host->h_addr)->s_addr;
   //
   if (cosam3_debug) {
-    char ipstr[18];
-    struct sockaddr_in addr;
+    char ipstr[18] = {0};
+    struct sockaddr_in addr = {0};
     //
-    memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    addr.sin_addr = *((struct in_addr *)host->h_addr);
+    addr.sin_addr.s_addr = ipaddr;
     //
     if (getnameinfo((struct sockaddr *)&addr, sizeof(struct sockaddr_in), ipstr,
                     sizeof(ipstr), NULL, 0, NI_NUMERICHOST) == 0) {
@@ -249,31 +219,25 @@ int cosam3_tcp_connect(const char *hostname, int port, uint32_t *ip) {
   }
   //
   if (ip != NULL)
-    *ip = ((struct in_addr *)host->h_addr)->s_addr;
-  return cosam3_tcp_connect_ip(((struct in_addr *)host->h_addr)->s_addr, port);
+    *ip = ipaddr;
+  return cosam3_tcp_connect_ip(ipaddr, port);
 }
 
 // <0: error; 0: ok
 int cosam3_tcp_disconnect(int fd) {
-  if (fd >= 0) {
-    timeout_remove(fd);
-    if (co_available()) {
-      int rc;
-      //
-      (void)co_shutdown(fd, SHUT_RDWR);
-      rc = co_close(fd);
-      if (rc < 0) {
-        errno = -rc;
-        return -1;
-      }
-      return 0;
-    }
-    //
-    (void)shutdown(fd, SHUT_RDWR);
-    return close(fd);
+  if (fd < 0)
+    return -1;
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
+    return -1;
+  timeout_remove(fd);
+  (void)co_shutdown(fd, SHUT_RDWR);
+  int rc = co_close(fd);
+  if (rc < 0) {
+    errno = -rc;
+    return -1;
   }
-  //
-  return -1;
+  return 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -285,7 +249,8 @@ int cosam3_tcp_send(int fd, const void *buf, size_t bufSize) {
     return -1;
   if (bufSize == 0)
     return 0;
-  if (co_require() < 0)
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
     return -1;
   //
   while (bufSize > 0) {
@@ -321,7 +286,8 @@ ssize_t cosam3_tcp_receive_ex(int fd, void *buf, size_t bufSize,
     return -1;
   if (bufSize == 0)
     return 0;
-  if (co_require() < 0)
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
     return -1;
   //
   while (bufSize > 0) {
@@ -356,42 +322,19 @@ ssize_t cosam3_tcp_receive(int fd, void *buf, size_t bufSize) {
 __attribute__((format(printf, 2, 3))) int cosam3_tcp_printf(int fd,
                                                             const char *fmt,
                                                             ...) {
-  int res;
-  char buf[1024], *p = buf;
-  int size = sizeof(buf) - 1;
+  va_list ap;
+  char *p = NULL;
   //
-  for (;;) {
-    va_list ap;
-    char *np;
-    int n;
-    //
-    va_start(ap, fmt);
-    n = vsnprintf(p, (size_t)size, fmt, ap);
-    va_end(ap);
-    //
-    if (n > -1 && n < size)
-      break;
-    if (n > -1)
-      size = n + 1;
-    else
-      size *= 2;
-    if (p == buf) {
-      if ((p = malloc((size_t)size + 4)) == NULL)
-        return -1;
-    } else {
-      if ((np = realloc(p, (size_t)size + 4)) == NULL) {
-        free(p);
-        return -1;
-      }
-      p = np;
-    }
-  }
+  va_start(ap, fmt);
+  int n = vasprintf(&p, fmt, ap);
+  va_end(ap);
   //
+  if (n < 0)
+    return -1;
   if (cosam3_debug)
     fprintf(stderr, "SENDING: %s", p);
-  res = cosam3_tcp_send(fd, p, strlen(p));
-  if (p != buf)
-    free(p);
+  int res = cosam3_tcp_send(fd, p, (size_t)n);
+  free(p);
   return res;
 }
 
@@ -400,7 +343,8 @@ int cosam3_tcp_receive_str(int fd, char *dest, size_t maxSize) {
   //
   if (fd < 0 || dest == NULL || maxSize < 2)
     return -1;
-  if (co_require() < 0)
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
     return -1;
   //
   dest[0] = 0;
@@ -454,16 +398,22 @@ int cosam3_tcp_receive_str(int fd, char *dest, size_t maxSize) {
 ////////////////////////////////////////////////////////////////////////////////
 int cosam3_udp_send_to_ip(uint32_t ip, int port, const void *buf,
                           size_t bufSize) {
-  struct sockaddr_in addr;
-  struct iovec iov;
-  struct msghdr msg;
+  struct sockaddr_in addr = {0};
+  struct iovec iov = {.iov_base = (void *)buf, .iov_len = bufSize};
+  struct msghdr msg = {
+      .msg_name = &addr,
+      .msg_namelen = sizeof(addr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
   int fd, res;
   //
   if (buf == NULL || bufSize < 1)
     return -1;
   if (port < 1 || port > 65535)
     port = 7655;
-  if (co_require() < 0)
+  co_t *coro = co_self();
+  if (!coro || !coro->sched)
     return -1;
   //
   if ((fd = co_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0) {
@@ -473,20 +423,9 @@ int cosam3_udp_send_to_ip(uint32_t ip, int port, const void *buf,
     return -1;
   }
   //
-  memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   addr.sin_addr.s_addr = ip;
-  //
-  memset(&iov, 0, sizeof(iov));
-  iov.iov_base = (void *)buf;
-  iov.iov_len = bufSize;
-  //
-  memset(&msg, 0, sizeof(msg));
-  msg.msg_name = &addr;
-  msg.msg_namelen = sizeof(addr);
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
   //
   res = co_sendmsg(fd, &msg, 0);
   //
@@ -503,7 +442,7 @@ int cosam3_udp_send_to_ip(uint32_t ip, int port, const void *buf,
     res = 0;
   }
   //
-  close_fd(fd);
+  (void)co_close(fd);
   //
   return res;
 }
@@ -520,14 +459,15 @@ int cosam3_udp_send_to(const char *hostname, int port, const void *buf,
     port = 7655;
   //
   host = gethostbyname(hostname);
-  if (host == NULL || host->h_name == NULL || !host->h_name[0]) {
+  if (host == NULL || host->h_name == NULL || !host->h_name[0] ||
+      host->h_addr_list == NULL || host->h_addr_list[0] == NULL) {
     if (cosam3_debug)
       fprintf(stderr, "ERROR: can't resolve '%s'\n", hostname);
     return -1;
   }
+  uint32_t ipaddr = ((struct in_addr *)host->h_addr)->s_addr;
   //
   if (ip != NULL)
-    *ip = ((struct in_addr *)host->h_addr)->s_addr;
-  return cosam3_udp_send_to_ip(((struct in_addr *)host->h_addr)->s_addr, port,
-                               buf, bufSize);
+    *ip = ipaddr;
+  return cosam3_udp_send_to_ip(ipaddr, port, buf, bufSize);
 }
